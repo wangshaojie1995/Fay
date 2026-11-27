@@ -1,31 +1,37 @@
 #核心启动模块
-import os
 import time
+import os
 import re
+import asyncio
 import pyaudio
 import socket
-import sys
-import asyncio
 import requests
 from core.interact import Interact
 from core.recorder import Recorder
-from core import fay_core
 from scheduler.thread_manager import MyThread
 from utils import util, config_util, stream_util
 from core.wsa_server import MyServer
 from core import wsa_server
 from core import socket_bridge_service
-from llm.agent import agent_service
-import subprocess
+# from llm.nlp_cognitive_stream import save_agent_memory
 
-feiFei: fay_core.FeiFei = None
-recorderListener: Recorder = None
+# 全局变量声明
+feiFei = None
+recorderListener = None
 __running = False
 deviceSocketServer = None
 DeviceInputListenerDict = {}
 ngrok = None
 socket_service_instance = None
+mcp_sse_server = None
+mcp_sse_thread = None
+# 是否启用内置 MCP SSE 服务器（默认关闭，需显式开启以避免端口/代理问题）
+mcp_sse_enabled = True
 
+# 延迟导入fay_core
+def get_fay_core():
+    from core import fay_core
+    return fay_core
 
 #启动状态
 def is_running():
@@ -53,6 +59,7 @@ class RecorderListener(Recorder):
     def get_stream(self):
         try:
             while True:
+                config_util.load_config()
                 record = config_util.config['source']['record']
                 if record['enabled']:
                     break
@@ -138,10 +145,16 @@ class DeviceInputListener(Recorder):
         addr = None
         while self.__running:
             try:
-                
                 data = b""
-                while self.deviceConnector:
+                while self.deviceConnector and self.__running:
                     data = self.deviceConnector.recv(2048)
+                    if not data:
+                        # 对端已优雅关闭连接（FIN），recv 返回空字节但不抛异常。
+                        # 不判断这一点会导致线程在死连接上以极高频率空转，
+                        # 且 stop() 永远无法让本线程退出（见下方 finally 与 stop()）。
+                        util.log(1, f"远程音频设备 {self.username} 连接已关闭，停止监听线程")
+                        self.__running = False
+                        break
                     if b"<username>" in data:
                         data_str = data.decode("utf-8")
                         match = re.search(r"<username>(.*?)</username>", data_str)
@@ -160,10 +173,20 @@ class DeviceInputListener(Recorder):
                         self.streamCache.write(data)
                     time.sleep(0.005)
                 self.streamCache.clear()
-         
+
             except Exception as err:
-                pass
+                # 连接被重置/网络异常等：视为连接已死，退出线程而不是无限重试
+                util.log(1, f"远程音频设备 {self.username} 监听异常，停止监听线程: {err}")
+                self.__running = False
             time.sleep(1)
+
+        # 线程即将退出：确保 socket 一定被关闭，避免 fd 泄漏
+        try:
+            if self.deviceConnector:
+                self.deviceConnector.close()
+        except Exception:
+            pass
+        self.deviceConnector = None
 
     def on_speaking(self, text):
         global feiFei
@@ -182,6 +205,15 @@ class DeviceInputListener(Recorder):
     def stop(self):
         super().stop()
         self.__running = False
+        # 主动关闭 socket：run() 的监听线程可能正阻塞在 recv() 上等待数据，
+        # 若连接已经是"僵尸连接"（对端未发 FIN/RST，例如 NAT 静默丢弃映射），
+        # 仅置 __running=False 不会让线程退出。强制关闭 socket 会让 recv()
+        # 立刻抛出异常，使线程能在下一轮循环及时感知并退出。
+        try:
+            if self.deviceConnector:
+                self.deviceConnector.close()
+        except Exception:
+            pass
 
     def is_remote(self):
         return True
@@ -190,20 +222,22 @@ class DeviceInputListener(Recorder):
 def device_socket_keep_alive():
     global DeviceInputListenerDict
     while __running:
-        delkey = None
-        for key, value in DeviceInputListenerDict.items():
+        # 先收集本轮所有死连接的 key，循环内部不直接 pop（会在遍历 dict 时报错），
+        # 遍历结束后统一清理。原实现发现一个死连接就 break，多个设备同时断线时
+        # 每 10 秒只能清理 1 个，清理速度远跟不上产生速度，是残留累积的重要原因。
+        dead_keys = []
+        for key, value in list(DeviceInputListenerDict.items()):
             try:
                 value.deviceConnector.send(b'\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8')#发送心跳包
                 if wsa_server.get_web_instance().is_connected(value.username):
-                    wsa_server.get_web_instance().add_cmd({"remote_audio_connect": True, "Username" : value.username}) 
+                    wsa_server.get_web_instance().add_cmd({"remote_audio_connect": True, "Username" : value.username})
             except Exception as serr:
                 util.printInfo(1, value.username, "远程音频输入输出设备已经断开：{}".format(key))
                 value.stop()
-                delkey = key
-                break
-        if delkey:
-             value =  DeviceInputListenerDict.pop(delkey)
-             if wsa_server.get_web_instance().is_connected(value.username):
+                dead_keys.append(key)
+        for key in dead_keys:
+            value = DeviceInputListenerDict.pop(key, None)
+            if value and wsa_server.get_web_instance().is_connected(value.username):
                 wsa_server.get_web_instance().add_cmd({"remote_audio_connect": False, "Username" : value.username})
         time.sleep(10)
 
@@ -227,11 +261,11 @@ def accept_audio_device_output_connect():
             #把DeviceInputListenner对象记录下来
             peername = str(deviceConnector.getpeername()[0]) + ":" + str(deviceConnector.getpeername()[1])
             DeviceInputListenerDict[peername] = deviceInputListener
-            util.log(1,"远程音频输入输出设备连接上：{}".format(addr))
+            util.log(1,"远程音频{}输入输出设备连接上：{}".format(len(DeviceInputListenerDict), addr))
         except Exception as e:
             pass
 
-#数字人端请求获取最新的自动播放消息，若自动播放服务关闭会自动退出自动播放
+#数字人端请求获取最新的自动播报消息，若自动播报服务关闭会自动退出自动播报
 def start_auto_play_service(): #TODO 评估一下有无优化的空间
     if config_util.config['source'].get('automatic_player_url') is None or config_util.config['source'].get('automatic_player_status') is None:
         return
@@ -243,12 +277,12 @@ def start_auto_play_service(): #TODO 评估一下有无优化的空间
             time.sleep(0.01)
             continue
         if is_auto_server_error:
-            util.printInfo(1, user, '60s后重连自动播放服务器')
+            util.printInfo(1, user, '60s后重连自动播报服务器')
             time.sleep(60)
-        # 请求自动播放服务器
-        with fay_core.auto_play_lock:
-            if config_util.config['source']['automatic_player_status'] and config_util.config['source']['automatic_player_url'] is not None and fay_core.can_auto_play == True and (config_util.config["interact"]["playSound"] or wsa_server.get_instance().is_connected(user)):
-                fay_core.can_auto_play = False
+        # 请求自动播报服务器
+        with get_fay_core().auto_play_lock:
+            if config_util.config['source']['automatic_player_status'] and config_util.config['source']['automatic_player_url'] is not None and get_fay_core().can_auto_play == True and (config_util.config["interact"]["playSound"] or wsa_server.get_instance().is_connected(user)):
+                get_fay_core().can_auto_play = False
                 post_data = {"user": user}
                 try:
                     response = requests.post(url, json=post_data, timeout=5)
@@ -263,16 +297,16 @@ def start_auto_play_service(): #TODO 评估一下有无优化的空间
                             continue
                         timestamp = data.get('timestamp')
                         interact = Interact("auto_play", 2, {'user': user, 'text': response_text, 'audio': audio_url})
-                        util.printInfo(1, user, '自动播放：{}，{}'.format(response_text, audio_url), time.time())
+                        util.printInfo(1, user, '自动播报：{}，{}'.format(response_text, audio_url), time.time())
                         feiFei.on_interact(interact)
                     else:
                         is_auto_server_error = True
-                        fay_core.can_auto_play = True
-                        util.printInfo(1, user, '请求自动播放服务器失败，错误代码是：{}'.format(response.status_code))
+                        get_fay_core().can_auto_play = True
+                        util.printInfo(1, user, '请求自动播报服务器失败，错误代码是：{}'.format(response.status_code))
                 except requests.exceptions.RequestException as e:
                     is_auto_server_error = True
-                    fay_core.can_auto_play = True
-                    util.printInfo(1, user, '请求自动播放服务器失败，错误信息是：{}'.format(e))
+                    get_fay_core().can_auto_play = True
+                    util.printInfo(1, user, '请求自动播报服务器失败，错误信息是：{}'.format(e))
         time.sleep(0.01)
      
 
@@ -286,16 +320,44 @@ def stop():
     global ngrok
     global socket_service_instance
     global deviceSocketServer
-
-    #停止外部应用
-    util.log(1, '停止外部应用...')
-    startup_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shell', 'run_startup.py')
-    if os.path.exists(startup_script):
-        from shell.run_startup import stop_all_processes
-        stop_all_processes()
+    global mcp_sse_server
+    global mcp_sse_thread
 
     util.log(1, '正在关闭服务...')
     __running = False
+
+    # 关闭 MCP SSE 服务
+    try:
+        if mcp_sse_server is not None:
+            util.log(1, '正在关闭MCP SSE服务器...')
+            try:
+                mcp_sse_server.should_exit = True
+            except Exception:
+                pass
+        if mcp_sse_thread is not None and mcp_sse_thread.is_alive():
+            mcp_sse_thread.join(timeout=2)
+        util.log(1, 'MCP SSE服务器已关闭')
+    except Exception as e:
+        util.log(1, f'MCP SSE服务器关闭异常: {e}')
+    
+    # 断开所有MCP服务连接
+    util.log(1, '正在断开所有MCP服务连接...')
+    try:
+        from faymcp import mcp_service
+        mcp_service.disconnect_all_mcp_servers()
+        util.log(1, '所有MCP服务连接已断开')
+    except Exception as e:
+        util.log(1, f'断开MCP服务连接失败: {str(e)}')
+    
+    # 保存代理记忆
+    util.log(1, '正在保存代理记忆...')
+    try:
+        from llm.nlp_cognitive_stream import save_agent_memory
+        save_agent_memory()
+        util.log(1, '代理记忆保存成功')
+    except Exception as e:
+        util.log(1, f'保存代理记忆失败: {str(e)}')
+    
     if recorderListener is not None:
         util.log(1, '正在关闭录音服务...')
         recorderListener.stop()
@@ -308,14 +370,21 @@ def stop():
                 value.stop()
         deviceSocketServer.close()
         if socket_service_instance is not None:
-            socket_service_instance.stop_server()
-            socket_service_instance = None 
+            try:
+                loop = socket_service_instance.loop
+                if loop is not None and loop.is_running():
+                    future = asyncio.run_coroutine_threadsafe(
+                        socket_service_instance.shutdown(), loop
+                    )
+                    try:
+                        future.result(timeout=5)
+                    except Exception as e:
+                        util.log(1, f'socket_bridge_service 关闭超时/异常: {e}')
+            except Exception as e:
+                util.log(1, f'关闭 socket_bridge_service 时异常: {e}')
+            socket_service_instance = None
     except:
         pass
-
-    if config_util.key_chat_module == "agent":
-        util.log(1, '正在关闭agent服务...')
-        agent_service.agent_stop()
 
     util.log(1, '正在关闭核心服务...')
     feiFei.stop()
@@ -328,13 +397,8 @@ def start():
     global recorderListener
     global __running
     global socket_service_instance
-
-    #启动外部应用
-    util.log(1,'启动外部应用...')
-    startup_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shell', 'run_startup.py')
-    if os.path.exists(startup_script):
-        subprocess.Popen([sys.executable, startup_script], 
-                        creationflags=subprocess.CREATE_NEW_CONSOLE)
+    global mcp_sse_server
+    global mcp_sse_thread
     
     util.log(1, '开启服务...')
     __running = True
@@ -343,18 +407,34 @@ def start():
     util.log(1, '读取配置...')
     config_util.load_config()
 
+    # 启动阶段预热 embedding 服务（避免首条消息时才初始化维度）
+    try:
+        util.log(1, '启动阶段预热 embedding 服务...')
+        from simulation_engine.gpt_structure import get_text_embedding
+        
+        # 检查服务是否已经初始化
+        from utils.api_embedding_service import get_embedding_service
+        service = get_embedding_service()
+        
+        if hasattr(service, 'embedding_dim') and service.embedding_dim is not None:
+            util.log(1, f'embedding 服务已初始化，维度: {service.embedding_dim}')
+        else:
+            util.log(1, '初始化 embedding 服务维度...')
+            get_text_embedding("dimension_check")
+            util.log(1, f'embedding 服务维度初始化完成: {service.embedding_dim}')
+        
+        util.log(1, 'embedding 服务预热完成')
+    except Exception as e:
+        util.log(1, f'embedding 服务预热失败: {str(e)}')
+
     #开启核心服务
     util.log(1, '开启核心服务...')
-    feiFei = fay_core.FeiFei()
+    feiFei = get_fay_core().FeiFei()
     feiFei.start()
 
-    #加载本地知识库
-    if config_util.key_chat_module == 'langchain':
-        from llm import nlp_langchain
-        nlp_langchain.save_all()
-    if config_util.key_chat_module == 'privategpt':    
-        from llm import nlp_privategpt
-        nlp_privategpt.save_all()
+    util.log(1, '初始化定时保存记忆及反思的任务...')
+    from llm.nlp_cognitive_stream import init_memory_scheduler
+    init_memory_scheduler()
 
     #开启录音服务
     record = config_util.config['source']['record']
@@ -371,29 +451,34 @@ def start():
     socket_bridge_service_Thread = MyThread(target=socket_service_instance.start_service)
     socket_bridge_service_Thread.start()
 
-    #启动agent服务
-    if config_util.key_chat_module == "agent":
-        util.log(1,'启动agent服务...')
-        agent_service.agent_start()
-
-    #启动自动播放服务
-    util.log(1,'启动自动播放服务...')
+    #启动自动播报服务
+    util.log(1,'启动自动播报服务...')
     MyThread(target=start_auto_play_service).start()
+
+    # 启动 MCP SSE 服务（需显式开启）
+    if mcp_sse_enabled:
+        try:
+            from faymcp import mcp_server as fay_mcp_server
+            import uvicorn
+            util.log(1, f"MCP SSE服务器启动中: http://{fay_mcp_server.HOST}:{fay_mcp_server.PORT}{fay_mcp_server.SSE_PATH}")
+            config = uvicorn.Config(
+                app=fay_mcp_server.app,
+                host=fay_mcp_server.HOST,
+                port=fay_mcp_server.PORT,
+                log_level="info"
+            )
+            mcp_sse_server = uvicorn.Server(config)
+            mcp_sse_thread = MyThread(target=mcp_sse_server.run, daemon=True)
+            mcp_sse_thread.start()
+        except Exception as e:
+            util.log(1, f"MCP SSE服务器启动异常: {e}")
+    else:
+        util.log(1, 'MCP SSE服务器默认未开启，设 FAY_MCP_SSE_ENABLE=1 可启用')
         
     util.log(1, '服务启动完成!')
-    util.log(1, 'in <msg> \t通过控制台交互')
-    util.log(1, 'restart \t重启服务')
-    util.log(1, 'start \t\t启动服务')
-    util.log(1, 'stop \t\t关闭服务')
-    util.log(1, 'exit \t\t结束程序')
-    util.log(1, '使用 \'help\' 获取帮助.')
-    if config_util.start_mode == 'web':
-        util.log(1, '请通过浏览器访问 http://127.0.0.1:5000/ 管理您的Fay')
-
     
-
 if __name__ == '__main__':
     ws_server: MyServer = None
-    feiFei: fay_core.FeiFei = None
+    feiFei: get_fay_core().FeiFei = None
     recorderListener: Recorder = None
     start()

@@ -1,6 +1,7 @@
 import http.client
 import urllib.parse
 import json
+import ssl
 from aliyunsdkcore.client import AcsClient
 from aliyunsdkcore.request import CommonRequest
 from core.authorize_tb import Authorize_Tb
@@ -8,6 +9,11 @@ import time
 from utils import util, config_util
 from utils import config_util as cfg
 import wave
+
+# 创建不验证SSL证书的上下文（用于服务器环境证书问题）
+_ssl_context = ssl.create_default_context()
+_ssl_context.check_hostname = False
+_ssl_context.verify_mode = ssl.CERT_NONE
 
 class Speech:
     def __init__(self):
@@ -63,7 +69,8 @@ class Speech:
             __client = AcsClient(
                 self.key_ali_nls_key_id,
                 self.key_ali_nls_key_secret,
-                "cn-shanghai"
+                "cn-shanghai",
+                verify=False  # 禁用SSL证书验证
             )
 
             __request = CommonRequest()
@@ -81,8 +88,9 @@ class Speech:
     
 
     def to_sample(self, text, style) :
+        file_url = None
         try:
-            history = self.__get_history(config_util.config["attribute"]["voice"], style, text)
+            history = self.__get_history(config_util.config["attribute"]["voice"] if config_util.config["attribute"]["voice"] is not None and config_util.config["attribute"]["voice"].strip() != "" else "阿斌", style, text)
             if history is not None:
                 return history
             self.set_token()
@@ -97,20 +105,17 @@ class Speech:
                 # 设置HTTPS Body。
                 body = {'appkey': self.ali_nls_app_key, 'token': self.token,'speech_rate':0, 'text': text, 'format': 'wav', 'sample_rate': 16000, 'voice': config_util.config["attribute"]["voice"]}
                 body = json.dumps(body)
-                conn = http.client.HTTPSConnection(host)
+                conn = http.client.HTTPSConnection(host, context=_ssl_context)
                 conn.request(method='POST', url=url, body=body, headers=httpHeaders)
                 # 处理服务端返回的响应。
                 response = conn.getresponse()
                 tt = time.time()
                 contentType = response.getheader('Content-Type')
                 body = response.read()
-                if 'audio/mpeg' == contentType :
+                if contentType and 'audio' in contentType : 
                     file_url = './samples/sample-' + str(int(time.time() * 1000)) + '.wav'
-                    with wave.open(file_url, 'wb') as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(16000)
-                        wf.writeframes(body)
+                    with open(file_url, 'wb') as f:
+                        f.write(body)
                 
                 else :
                     util.log(1, "[x] 语音转换失败！")

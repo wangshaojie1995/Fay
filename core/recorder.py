@@ -4,6 +4,7 @@ import math
 import time
 import threading
 from abc import abstractmethod
+from queue import Queue
 
 from asr.ali_nls import ALiNls
 from asr.funasr import FunASR
@@ -16,6 +17,7 @@ import tempfile
 import wave
 from core import fay_core
 from core import interact
+from core import stream_manager
 # 麦克风启动时间 (秒)
 _ATTACK = 0.1
 
@@ -90,7 +92,7 @@ class Recorder:
             fay_core.can_auto_play = True
 
     def __waitingResult(self, iat: asrclient, audio_data):
-        self.processing = True
+        self.__processing = True
         t = time.time()
         tm = time.time()
         if self.ASRMode == "funasr"  or self.ASRMode == "sensevoice":
@@ -99,7 +101,8 @@ class Recorder:
         
         # return
         # 等待结果返回
-        while not iat.done and time.time() - t < 1:
+        asr_timeout = 10 if (self.ASRMode == "funasr" or self.ASRMode == "sensevoice") else 1
+        while not iat.done and time.time() - t < asr_timeout:
             time.sleep(0.01)
         text = iat.finalResults
         util.printInfo(1, self.username, "语音处理完成！ 耗时: {} ms".format(math.floor((time.time() - tm) * 1000)))
@@ -108,40 +111,73 @@ class Recorder:
                 #普通唤醒模式
                 if cfg.config['source']['wake_word_type'] == 'common':
 
-                    if not self.wakeup_matched:
+                    # 判断是否需要进行唤醒词检测
+                    # 1. 未唤醒状态需要检测
+                    # 2. 已唤醒但系统正在播放时也需要检测（用于打断）
+                    if not self.wakeup_matched or (self.wakeup_matched and self.__fay.speaking):
+                        # 记录是否为打断场景
+                        is_interrupt = self.wakeup_matched and self.__fay.speaking
+
                         #唤醒词判断
-                        wake_word =  cfg.config['source']['wake_word']
+                        wake_word = cfg.config['source']['wake_word']
                         wake_word_list = wake_word.split(',')
                         wake_up = False
                         for word in wake_word_list:
                             if word in text:
-                                    wake_up = True
+                                wake_up = True
+                                break
+
                         if wake_up:
-                            util.printInfo(1, self.username, "唤醒成功！")
+                            # 如果是打断场景，先清除当前播放
+                            if is_interrupt:
+                                util.printInfo(1, self.username, "检测到唤醒词，打断当前播放")
+                                stream_manager.new_instance().clear_Stream_with_audio(self.username)
+                            else:
+                                util.printInfo(1, self.username, "唤醒成功！")
+
+                            # 发送唤醒成功的UI提示
                             if wsa_server.get_web_instance().is_connected(self.username):
-                                wsa_server.get_web_instance().add_cmd({"panelMsg": "唤醒成功！", "Username" : self.username , 'robot': f'http://{cfg.fay_url}:5000/robot/Listening.jpg'})
+                                wsa_server.get_web_instance().add_cmd({"panelMsg": "唤醒成功！", "Username" : self.username , 'robot': f'{cfg.fay_url}/robot/Listening.jpg'})
                             if wsa_server.get_instance().is_connected(self.username):
-                                content = {'Topic': 'Unreal', 'Data': {'Key': 'log', 'Value': "唤醒成功！"}, 'Username' : self.username, 'robot': f'http://{cfg.fay_url}:5000/robot/Listening.jpg'}
+                                content = {'Topic': 'human', 'Data': {'Key': 'log', 'Value': "唤醒成功！"}, 'Username' : self.username, 'robot': f'{cfg.fay_url}/robot/Listening.jpg'}
                                 wsa_server.get_instance().add_cmd(content)
+
                             self.wakeup_matched = True  # 唤醒成功
                             with fay_core.auto_play_lock:
                                 fay_core.can_auto_play = False
-                            #self.on_speaking(text)
-                            intt = interact.Interact("auto_play", 2, {'user': self.username, 'text': "在呢，你说？"})
+
+                            # 使用状态管理器处理唤醒回复
+                            from utils.stream_state_manager import get_state_manager
+                            state_manager = get_state_manager()
+                            state_manager.start_new_session(self.username, "auto_play")
+
+                            intt = interact.Interact("auto_play", 2, {'user': self.username, 'text': "在呢，你说？" , "isfirst" : True, "isend" : True})
                             self.__fay.on_interact(intt)
-                            self.processing = False
-                            self.timer.cancel()  # 取消之前的计时器任务
-                            
+                            # 只在非打断场景下清除流，打断场景已在第133行清除过
+                            if not is_interrupt:
+                                stream_manager.new_instance().clear_Stream_with_audio(self.username)
+                            self.__processing = False
+                            if hasattr(self, 'timer') and self.timer:
+                                self.timer.cancel()  # 取消之前的计时器任务
+                            # 重新创建并启动timer
+                            self.timer = threading.Timer(60, self.reset_wakeup_status)
+                            self.timer.start()
                         else:
-                            util.printInfo(1, self.username, "[!] 待唤醒！")
-                            if wsa_server.get_web_instance().is_connected(self.username):
-                                wsa_server.get_web_instance().add_cmd({"panelMsg": "[!] 待唤醒！", "Username" : self.username , 'robot': f'http://{cfg.fay_url}:5000/robot/Normal.jpg'})
-                            if wsa_server.get_instance().is_connected(self.username):
-                                content = {'Topic': 'Unreal', 'Data': {'Key': 'log', 'Value': "[!] 待唤醒！"}, 'Username' : self.username, 'robot': f'http://{cfg.fay_url}:5000/robot/Normal.jpg'}
-                                wsa_server.get_instance().add_cmd(content)
+                            # 没有检测到唤醒词
+                            if not is_interrupt:  # 只有真正的未唤醒状态才显示"待唤醒"
+                                util.printInfo(1, self.username, "[!] 待唤醒！")
+                                if wsa_server.get_web_instance().is_connected(self.username):
+                                    wsa_server.get_web_instance().add_cmd({"panelMsg": "[!] 待唤醒！", "Username" : self.username , 'robot': f'{cfg.fay_url}/robot/Normal.jpg'})
+                                if wsa_server.get_instance().is_connected(self.username):
+                                    content = {'Topic': 'human', 'Data': {'Key': 'log', 'Value': "[!] 待唤醒！"}, 'Username' : self.username, 'robot': f'{cfg.fay_url}/robot/Normal.jpg'}
+                                    wsa_server.get_instance().add_cmd(content)
+                            # 如果是打断场景但没有唤醒词，什么都不做（忽略输入）
+                            # 无论是否检测到唤醒词，都要重置处理状态，避免阻塞后续语音识别
+                            self.__processing = False
                     else:
+                        # 已唤醒且不在播放，正常处理用户输入
                         self.on_speaking(text)
-                        self.processing = False
+                        self.__processing = False
                         self.timer.cancel()  # 取消之前的计时器任务
                         self.timer = threading.Timer(60, self.reset_wakeup_status)  # 重设计时器为60秒
                         self.timer.start()
@@ -159,37 +195,40 @@ class Recorder:
                     if wake_up:
                         util.printInfo(1, self.username, "唤醒成功！")
                         if wsa_server.get_web_instance().is_connected(self.username):
-                            wsa_server.get_web_instance().add_cmd({"panelMsg": "唤醒成功！", "Username" : self.username , 'robot': f'http://{cfg.fay_url}:5000/robot/Listening.jpg'})
+                            wsa_server.get_web_instance().add_cmd({"panelMsg": "唤醒成功！", "Username" : self.username , 'robot': f'{cfg.fay_url}/robot/Listening.jpg'})
                         if wsa_server.get_instance().is_connected(self.username):
-                            content = {'Topic': 'Unreal', 'Data': {'Key': 'log', 'Value': "唤醒成功！"}, 'Username' : self.username, 'robot': f'http://{cfg.fay_url}:5000/robot/Listening.jpg'}
+                            content = {'Topic': 'human', 'Data': {'Key': 'log', 'Value': "唤醒成功！"}, 'Username' : self.username, 'robot': f'{cfg.fay_url}/robot/Listening.jpg'}
                             wsa_server.get_instance().add_cmd(content)
-                        #去除唤醒词后语句
-                        question = text#[len(wake_up_word):].lstrip()
+                        question = text#[len(wake_up_word):].lstrip()不去除唤醒词
+                        stream_manager.new_instance().clear_Stream_with_audio(self.username)
+                        time.sleep(0.3)
                         self.on_speaking(question)
-                        self.processing = False
+                        self.__processing = False
                     else:
                         util.printInfo(1, self.username, "[!] 待唤醒！")
                         if wsa_server.get_web_instance().is_connected(self.username):
-                            wsa_server.get_web_instance().add_cmd({"panelMsg": "[!] 待唤醒！", "Username" : self.username , 'robot': f'http://{cfg.fay_url}:5000/robot/Normal.jpg'})
+                            wsa_server.get_web_instance().add_cmd({"panelMsg": "[!] 待唤醒！", "Username" : self.username , 'robot': f'{cfg.fay_url}/robot/Normal.jpg'})
                         if wsa_server.get_instance().is_connected(self.username):
-                            content = {'Topic': 'Unreal', 'Data': {'Key': 'log', 'Value': "[!] 待唤醒！"}, 'Username' : self.username, 'robot': f'http://{cfg.fay_url}:5000/robot/Normal.jpg'}
+                            content = {'Topic': 'human', 'Data': {'Key': 'log', 'Value': "[!] 待唤醒！"}, 'Username' : self.username, 'robot': f'{cfg.fay_url}/robot/Normal.jpg'}
                             wsa_server.get_instance().add_cmd(content)
+                        # 未命中前置唤醒词时需要释放处理状态，避免麦克风阻塞
+                        self.__processing = False
 
             #非唤醒模式
             else:
                  self.on_speaking(text)
-                 self.processing = False
+                 self.__processing = False
         else:
             #TODO 为什么这个设为False
             # if self.wakeup_matched:
             #     self.wakeup_matched = False
-            self.processing = False
+            self.__processing = False
             util.printInfo(1, self.username, "[!] 语音未检测到内容！")
             self.dynamic_threshold = self.__get_history_percentage(30)
             if wsa_server.get_web_instance().is_connected(self.username):
-                wsa_server.get_web_instance().add_cmd({"panelMsg": "", 'Username' : self.username, 'robot': f'http://{cfg.fay_url}:5000/robot/Normal.jpg'})
+                wsa_server.get_web_instance().add_cmd({"panelMsg": "", 'Username' : self.username, 'robot': f'{cfg.fay_url}/robot/Normal.jpg'})
             if wsa_server.get_instance().is_connected(self.username):
-                content = {'Topic': 'Unreal', 'Data': {'Key': 'log', 'Value': ""}, 'Username' : self.username, 'robot': f'http://{cfg.fay_url}:5000/robot/Normal.jpg'}
+                content = {'Topic': 'human', 'Data': {'Key': 'log', 'Value': ""}, 'Username' : self.username, 'robot': f'{cfg.fay_url}/robot/Normal.jpg'}
                 wsa_server.get_instance().add_cmd(content)
 
     def __record(self):   
@@ -228,9 +267,10 @@ class Recorder:
             if cfg.config['source']['wake_word_enabled'] == False and self.__fay.speaking == True:
                 can_listen = False
             
-            #普通唤醒模式已经激活，并且面板或数字人正在输出声音时不能拾音
-            if cfg.config['source']['wake_word_enabled'] == True and cfg.config['source']['wake_word_type'] == 'common' and self.wakeup_matched == True and self.__fay.speaking == True:
-                can_listen = False
+            # 允许在播放时继续拾音，以便检测唤醒词实现打断功能
+            # 原代码会在播放时阻止拾音，导致无法用唤醒词打断
+            # if cfg.config['source']['wake_word_enabled'] == True and cfg.config['source']['wake_word_type'] == 'common' and self.wakeup_matched == True and self.__fay.speaking == True:
+            #     can_listen = False
 
             if can_listen == False:#掉弃录音
                 data = None
@@ -268,11 +308,15 @@ class Recorder:
                             time.sleep(0.01)
                         for i in range(len(self.__history_data) - 1): #当前data在下面会做发送，这里是发送激活前的音频数据，以免漏掉信息
                             buf = self.__history_data[i]
-                            audio_data_list.append(self.__process_audio_data(buf, self.channels))
+                            #重采样：采集设备非 16kHz 时，统一重采样到 16kHz 再送 ASR
+                            mono_data = self.__process_audio_data(buf, self.channels)
+                            if self.sample_rate != 16000:
+                                mono_data = self._resample_audio(mono_data, self.sample_rate, 16000)
+                            audio_data_list.append(mono_data)
                             if self.ASRMode == "ali":
-                                self.__aLiNls.send(self.__process_audio_data(buf, self.channels).tobytes())
+                                self.__aLiNls.send(mono_data.tobytes())
                             else:
-                                concatenated_audio.extend(self.__process_audio_data(buf, self.channels).tobytes())
+                                concatenated_audio.extend(mono_data.tobytes())
                         self.__history_data.clear()
                 else:#结束拾音
                     last_mute_time = time.time()
@@ -281,21 +325,26 @@ class Recorder:
                             isSpeaking = False
                             self.__aLiNls.end()
                             util.printInfo(1, self.username, "语音处理中...")
-                            self.__waitingResult(self.__aLiNls, concatenated_audio)
+                            
 
                             mono_data = self.__concatenate_audio_data(audio_data_list)
+                            self.__waitingResult(self.__aLiNls, mono_data)
                             self.__save_audio_to_wav(mono_data, self.sample_rate, "cache_data/input.wav")
                             audio_data_list = []
                 
                 #拾音中
                 if isSpeaking:
-                    audio_data_list.append(self.__process_audio_data(data, self.channels))
+                    #重采样：采集设备非 16kHz 时，统一重采样到 16kHz 再送 ASR
+                    mono_data = self.__process_audio_data(data, self.channels)
+                    if self.sample_rate != 16000:
+                        mono_data = self._resample_audio(mono_data, self.sample_rate, 16000)
+                    audio_data_list.append(mono_data)
                     if self.ASRMode == "ali":
-                        self.__aLiNls.send(self.__process_audio_data(data, self.channels).tobytes())
+                        self.__aLiNls.send(mono_data.tobytes())
                     else:
-                        concatenated_audio.extend(self.__process_audio_data(data, self.channels).tobytes())
+                        concatenated_audio.extend(mono_data.tobytes())
             except Exception as e:
-                printInfo(1, self.username, "录音失败: " + str(e))
+                util.printInfo(1, self.username, "录音失败: " + str(e))
 
     #异步发送 WebSocket 通知
     def __notify_listening_status(self):
@@ -309,14 +358,14 @@ class Recorder:
                     wsa_server.get_web_instance().add_cmd({
                         "panelMsg": "聆听中...", 
                         'Username': self.username, 
-                        'robot': f'http://{cfg.fay_url}:5000/robot/Listening.jpg'
+                        'robot': f'{cfg.fay_url}/robot/Listening.jpg'
                     })
                 if wsa_server.get_instance().is_connected(self.username):
                     content = {
-                        'Topic': 'Unreal', 
+                        'Topic': 'human', 
                         'Data': {'Key': 'log', 'Value': "聆听中..."}, 
                         'Username': self.username, 
-                        'robot': f'http://{cfg.fay_url}:5000/robot/Listening.jpg'
+                        'robot': f'{cfg.fay_url}/robot/Listening.jpg'
                     }
                     wsa_server.get_instance().add_cmd(content)
             except Exception as e:
@@ -349,7 +398,18 @@ class Recorder:
         # 将累积的音频数据块连接起来
         data = np.concatenate(audio_data_list)
         return data
-    
+
+    #重采样：将单声道 int16 音频从 orig_rate 重采样到 target_rate（默认 16kHz，ASR 要求）
+    def _resample_audio(self, data: np.ndarray, orig_rate: int, target_rate: int = 16000) -> np.ndarray:
+        """将 numpy int16 数组从 orig_rate 重采样到 target_rate"""
+        if orig_rate == target_rate:
+            return data
+        import scipy.signal  # 惰性导入：仅非 16kHz 设备需要，避免 scipy 成为硬依赖
+        # 转为 float32 进行重采样（避免溢出），再四舍五入回 int16
+        float_data = data.astype(np.float32)
+        resampled = scipy.signal.resample_poly(float_data, target_rate, orig_rate)
+        return np.round(resampled).astype(np.int16)
+
     #转变为单声道np.int16
     def __process_audio_data(self, data, channels):
         data = bytearray(data)
